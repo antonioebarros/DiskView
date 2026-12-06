@@ -1,0 +1,13 @@
+# Dependências Python (no Debian/Ubuntu/KDE geralmente já vem via pacote python3-pyqt5)
+PyQt5>=5.15
+
+# Utilitários nativos Linux esperados no sistema:
+#   util-linux   (lsblk, findmnt, mount, umount, blkid)
+#   cryptsetup   (cryptsetup)
+#   policykit-1  (pkexec)
+#   glib2 / gio  (gio trash)
+#   psmisc       (fuser)
+#   smartmontools (smartctl)
+#   udisks2      (udisksctl)
+#   ffmpeg       (miniaturas de vídeo)
+#   xdg-utils    (xdg-open)

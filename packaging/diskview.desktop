@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=DiskView
+GenericName=Visualizador de Discos e Armazenamento
+Comment=Gerencie discos, saúde SMART, volumes LUKS e arquivos por categoria com estética de terminal
+Exec=/usr/local/bin/diskview
+Icon=diskview
+Terminal=false
+Categories=System;Filesystem;
+Keywords=disco;armazenamento;luks;smart;arquivos;hd;ssd;storage;miniaturas;
+StartupNotify=true
+StartupWMClass=diskview
