@@ -82,6 +82,7 @@ printf '%s✔ Comando global instalado em %s%s\n' "$G" "$BIN_DEST" "$Z"
 # 4. Camada de segurança LUKS + Polkit (S-01)
 install -d -o root -g root -m 0755 "$HELPER_DIR"
 install -o root -g root -m 0755 "$DIR/core/luks_helper.py" "$HELPER_DEST"
+install -o root -g root -m 0755 "$DIR/packaging/smart-helper.sh" "$HELPER_DIR/smart-helper"
 printf '%s✔ Helper LUKS seguro instalado em %s (root:root 0755)%s\n' "$G" "$HELPER_DEST" "$Z"
 
 if [ -f "$DIR/packaging/org.diskview.luks.policy" ] && [ -d "/usr/share/polkit-1/actions" ]; then

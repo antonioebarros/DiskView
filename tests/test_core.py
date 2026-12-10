@@ -6,6 +6,8 @@ import os
 import pwd
 import tempfile
 import unittest
+from pathlib import Path
+from urllib.parse import quote
 from unittest.mock import patch
 
 from core.disks import SYSTEM_MOUNT_PREFIXES as DISKS_SYS_PREFIXES
@@ -245,6 +247,17 @@ class TestScanner(unittest.TestCase):
 
 
 class TestSafetyLayer(unittest.TestCase):
+    def setUp(self) -> None:
+        sandbox = tempfile.TemporaryDirectory(prefix="diskview_state_")
+        self.addCleanup(sandbox.cleanup)
+        self.state = Path(sandbox.name)
+        env = patch.dict(os.environ, {
+            "XDG_STATE_HOME": str(self.state / "state"),
+            "XDG_DATA_HOME": str(self.state / "share"),
+            "XDG_CACHE_HOME": str(self.state / "cache"),
+        })
+        env.start()
+        self.addCleanup(env.stop)
     def test_critical_paths_are_strictly_blocked(self) -> None:
         mounts = {"/", "/boot", "/mnt/backup"}
         blocked_targets = [
@@ -331,8 +344,40 @@ class TestSafetyLayer(unittest.TestCase):
             ok, reason = validate_path_for_deletion(f1, allow_symlinks=True, active_mounts={"/"})
             self.assertTrue(ok, reason)
             res = delete_to_trash(f1, active_mounts={"/"})
-            if res.success:
-                self.assertFalse(os.path.exists(f1))
+            self.assertTrue(res.success, res.message)
+            self.assertFalse(os.path.exists(f1))
+            trash = self.state / "share" / "Trash"
+            self.assertEqual((trash / "files" / "para_lixeira.txt").read_bytes(), b"conteudo")
+            info = (trash / "info" / "para_lixeira.txt.trashinfo").read_text()
+            self.assertIn(f"Path={quote(f1)}\n", info)
+            audit = (self.state / "state" / "diskview" / "audit.log").read_text()
+            self.assertIn("mode=trash status=OK", audit)
+            self.assertNotIn("para_lixeira.txt", audit)
+
+    def test_same_size_edit_is_blocked_and_contents_are_preserved(self) -> None:
+        path = self.state / "editado.txt"
+        path.write_bytes(b"antes")
+        second = path.stat().st_mtime_ns // 1_000_000_000 * 1_000_000_000
+        os.utime(path, ns=(second, second + 100_000_000))
+        st = path.stat()
+        path.write_bytes(b"outro")
+        os.utime(path, ns=(second, second + 200_000_000))
+        result = delete_permanently(
+            str(path), expected_size=st.st_size, expected_mtime=st.st_mtime,
+            expected_ino=st.st_ino, expected_device=st.st_dev,
+        )
+        self.assertFalse(result.success, result.message)
+        self.assertEqual(path.read_bytes(), b"outro")
+
+    def test_overwrite_refuses_files_with_hard_links(self) -> None:
+        path = self.state / "original.txt"
+        path.write_bytes(b"preservar")
+        alias = self.state / "outro-nome.txt"
+        alias.hardlink_to(path)
+        result = delete_permanently(str(path), use_shred=True)
+        self.assertFalse(result.success, result.message)
+        self.assertEqual(path.read_bytes(), b"preservar")
+        self.assertEqual(alias.read_bytes(), b"preservar")
 
 
 class TestLuksSecurityAudit(unittest.TestCase):

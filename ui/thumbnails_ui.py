@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from PyQt5.QtCore import QEvent, QModelIndex, QPoint, QRect, QSize, Qt
+from PyQt5.QtCore import QEvent, QModelIndex, QPoint, QRect, QSize, Qt, QTimer
 from PyQt5.QtGui import QColor, QFontMetrics, QPainter, QPainterPath, QPen
 from PyQt5.QtWidgets import (
     QAbstractItemView,
@@ -103,7 +103,7 @@ class ThumbnailDelegate(QStyledItemDelegate):
         )
         painter.fillRect(preview_rect, QColor("#0b0d11"))
 
-        pix, loading = self._thumbs.get_pixmap(fe.path, fe.category, fe.mtime, fe.size_bytes)
+        pix, loading = self._thumbs.get_pixmap(fe.path, fe.category)
         cat_meta = CATEGORY_META.get(fe.category, CATEGORY_META["other"])
         accent = QColor(cat_meta["color"])
 
@@ -203,6 +203,7 @@ class ThumbnailListView(QListView):
         self.setFlow(QListView.LeftToRight)
         self.setWrapping(True)
         self.setUniformItemSizes(True)
+        self.setLayoutMode(QListView.Batched)
         self.setSpacing(10)
         self.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
@@ -212,3 +213,12 @@ class ThumbnailListView(QListView):
 
         self._delegate = ThumbnailDelegate(thumb_manager, self)
         self.setItemDelegate(self._delegate)
+        self._repaint_timer = QTimer(self)
+        self._repaint_timer.setSingleShot(True)
+        self._repaint_timer.setInterval(30)
+        self._repaint_timer.timeout.connect(self.viewport().update)
+        thumb_manager.thumbnailReady.connect(self._schedule_repaint)
+
+    def _schedule_repaint(self, _path: str) -> None:
+        if self.isVisible() and not self._repaint_timer.isActive():
+            self._repaint_timer.start()

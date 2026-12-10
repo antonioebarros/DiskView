@@ -11,18 +11,19 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.models import DiskInfo, HealthAttribute, HealthReport
 
-_VALID_DEV_RE = re.compile(r"^/dev/[A-Za-z0-9_.-]+$")
+_VALID_DEV_RE = re.compile(r"/dev/[A-Za-z0-9_-][A-Za-z0-9_.-]*")
+INSTALLED_SMART_HELPER = "/usr/libexec/diskview/smart-helper"
 
 
 def _validate_dev_path(dev_path: str) -> bool:
-    return bool(dev_path and _VALID_DEV_RE.match(dev_path))
+    return bool(dev_path and _VALID_DEV_RE.fullmatch(dev_path))
 
 
 def _find_smartctl() -> Optional[str]:
     for candidate in ("/usr/sbin/smartctl", "/sbin/smartctl", "/usr/bin/smartctl"):
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
             return candidate
-    return shutil.which("smartctl")
+    return None
 
 
 def _parse_udisks_drive_path(block_info_text: str) -> Optional[str]:
@@ -402,7 +403,7 @@ def parse_smartctl_json(payload: Dict[str, Any], disk: DiskInfo, raw_text: str =
 
 
 def get_full_smart_health(disk: DiskInfo) -> Tuple[HealthReport, str]:
-    """Consulta relatório SMART completo via `pkexec smartctl -j -H -A -i`.
+    """Consulta o relatório SMART pelo helper de leitura instalado.
 
     Retorna (HealthReport, log_line).
     """
@@ -427,10 +428,16 @@ def get_full_smart_health(disk: DiskInfo) -> Tuple[HealthReport, str]:
         return rep, "smartctl -> utilitário não encontrado"
 
     pkexec_bin = shutil.which("pkexec")
-    if os.geteuid() == 0:
-        cmd = [smartctl_bin, "-j", "-H", "-A", "-i", disk.dev_path]
-    elif pkexec_bin:
-        cmd = [pkexec_bin, smartctl_bin, "-j", "-H", "-A", "-i", disk.dev_path]
+    if not os.access(INSTALLED_SMART_HELPER, os.X_OK):
+        rep = HealthReport(
+            device=disk.dev_path,
+            source="smartctl",
+            overall_status="REQUER_AUTH",
+            error="Helper SMART não instalado. Execute o instalador do DiskView atualizado.",
+        )
+        return rep, "smartctl -> helper indisponível"
+    if pkexec_bin:
+        cmd = [pkexec_bin, INSTALLED_SMART_HELPER, disk.dev_path]
     else:
         rep = HealthReport(
             device=disk.dev_path,
@@ -466,7 +473,7 @@ def get_full_smart_health(disk: DiskInfo) -> Tuple[HealthReport, str]:
         return rep, f"smartctl {disk.dev_path} -> erro: {exc}"
 
     # pkexec retorna 126 quando o usuário cancela a senha ou 127 se não autorizado
-    if proc.returncode in (126, 127) and not proc.stdout.strip():
+    if proc.returncode == 126 and not proc.stdout.strip():
         rep = HealthReport(
             device=disk.dev_path,
             source="smartctl",

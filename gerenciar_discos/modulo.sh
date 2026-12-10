@@ -5,6 +5,11 @@
 
 set -euo pipefail
 
+if (( EUID == 0 )); then
+  echo "Execute como usuário comum. O módulo usa sudo para a instalação." >&2
+  exit 1
+fi
+
 MOD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # B-02: Carrega core/lib.sh apenas se existir; caso contrário usa fallbacks locais
@@ -24,6 +29,7 @@ fi
 REAL_USER="${SUDO_USER:-$(id -un)}"
 BIN_MONTAR="/usr/local/bin/montar-hd"
 BIN_DESMONTAR="/usr/local/bin/desmontar-hd"
+CONFIG_LIB="/usr/local/libexec/diskview/hd-config.sh"
 MOUNT_POINT="${DISKVIEW_MOUNT_POINT:-/media/$REAL_USER/hd2}"
 
 hd_status() {
@@ -41,7 +47,7 @@ hd_status() {
     info "HD secundário ($MOUNT_POINT) não está montado no momento."
   fi
 
-  if [ -x "$BIN_MONTAR" ] && [ -x "$BIN_DESMONTAR" ]; then
+  if [ -x "$BIN_MONTAR" ] && [ -x "$BIN_DESMONTAR" ] && [ -r "$CONFIG_LIB" ]; then
     ok "Comandos globais instalados: montar-hd e desmontar-hd (em /usr/local/bin)"
   else
     warn "Comandos globais ainda não instalados em /usr/local/bin"
@@ -52,6 +58,7 @@ hd_instalar() {
   header "Instalando Comandos Globais: montar-hd e desmontar-hd"
   need_sudo || return 1
 
+  sudo install -D -o root -g root -m 0644 "$MOD_DIR/hd-config.sh" "$CONFIG_LIB"
   sudo install -o root -g root -m 0755 "$MOD_DIR/montar-hd.sh" "$BIN_MONTAR"
   sudo install -o root -g root -m 0755 "$MOD_DIR/desmontar-hd.sh" "$BIN_DESMONTAR"
 
@@ -69,7 +76,7 @@ hd_desmontar() {
 hd_remover() {
   header "Removendo Comandos Globais de HD"
   need_sudo || return 1
-  sudo rm -f "$BIN_MONTAR" "$BIN_DESMONTAR"
+  sudo rm -f "$BIN_MONTAR" "$BIN_DESMONTAR" "$CONFIG_LIB"
   ok "Comandos removidos de /usr/local/bin."
 }
 

@@ -235,6 +235,7 @@ class FileEntry:
     extension: str
     ino: int = 0
     apparent_bytes: int = 0
+    ctime_ns: Optional[int] = None
 
 
 @dataclass
@@ -267,6 +268,7 @@ class ScanResult:
     top_folders: List[FolderStats] = field(default_factory=list)
     duration_sec: float = 0.0
     cancelled: bool = False
+    device: Optional[int] = None
 
 
 @dataclass

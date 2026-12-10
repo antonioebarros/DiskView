@@ -13,11 +13,11 @@ Regras estritas de segurança e anti-corrupção:
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import pwd
 import re
-import shutil
 import stat
 import subprocess
 import sys
@@ -60,11 +60,11 @@ def _emit(ok: bool, message: str, **extra: Any) -> int:
     return 0 if ok else 1
 
 
-def _find_bin(name: str, fallbacks: Tuple[str, ...]) -> Optional[str]:
+def _find_bin(fallbacks: Tuple[str, ...]) -> Optional[str]:
     for cand in fallbacks:
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
-    return shutil.which(name)
+    return None
 
 
 def _verify_helper_security() -> Tuple[bool, str]:
@@ -117,17 +117,14 @@ def _is_system_mountpoint(mp: str) -> bool:
 
 
 def _is_allowed_user_unmount_path(mp: str, username: str) -> bool:
-    """No unmount_close, só permite desmontar pontos sob /media/<user>/ ou /run/media/<user>/."""
-    norm = os.path.normpath(mp)
-    allowed_bases = (
-        os.path.normpath(f"/media/{username}") + "/",
-        os.path.normpath(f"/run/media/{username}") + "/",
+    return (
+        mp == os.path.normpath(mp)
+        and os.path.dirname(mp) in (f"/media/{username}", f"/run/media/{username}")
     )
-    return any(norm.startswith(base) for base in allowed_bases)
 
 
 def _validate_block_device(dev_path: str) -> Tuple[bool, str]:
-    if not dev_path or not VALID_DEV_RE.match(dev_path):
+    if not dev_path or not VALID_DEV_RE.fullmatch(dev_path):
         return False, f"Caminho de dispositivo inválido: {dev_path!r}"
     try:
         st = os.stat(dev_path)
@@ -139,7 +136,7 @@ def _validate_block_device(dev_path: str) -> Tuple[bool, str]:
 
 
 def _validate_mapper_name(name: str) -> Tuple[bool, str]:
-    if not name or not VALID_MAPPER_RE.match(name) or ".." in name:
+    if not name or not VALID_MAPPER_RE.fullmatch(name) or ".." in name:
         return False, f"Nome de mapper LUKS inválido: {name!r}"
     return True, "OK"
 
@@ -181,14 +178,45 @@ def _sanitize_mount_label(raw: str, fallback: str) -> str:
 def _validate_mount_point_for_mount(mount_point: str, username: str) -> Tuple[bool, str]:
     norm = os.path.normpath(mount_point)
     allowed_prefix = os.path.normpath(f"/media/{username}")
-    if _is_system_mountpoint(norm) or norm == allowed_prefix:
+    if mount_point != norm or _is_system_mountpoint(norm) or norm == allowed_prefix:
         return False, f"Ponto de montagem não permitido: {norm}"
     if not norm.startswith(allowed_prefix + "/"):
         return False, f"Por segurança, montagens só são permitidas dentro de '{allowed_prefix}/'."
     rel = norm[len(allowed_prefix) + 1 :]
-    if "/" in rel or rel in ("", ".", "..") or not SAFE_DIR_RE.match(rel):
+    if "/" in rel or rel in ("", ".", "..") or not SAFE_DIR_RE.fullmatch(rel):
         return False, f"Nome de pasta de montagem inválido: {rel!r}"
     return True, "OK"
+
+
+def _verify_mount_directory(path: str, *, create: bool = False) -> None:
+    """Verifica cada componente sem seguir links, exigindo ancestrais protegidos."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        components = path.strip("/").split("/")
+        for index, component in enumerate(components):
+            created = False
+            if create and index > 0:
+                try:
+                    os.mkdir(component, 0o755, dir_fd=fd)
+                    created = True
+                except FileExistsError:
+                    pass
+            child = os.open(component, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            if not create and index == len(components) - 1:
+                # Enquanto montada, a raiz do próprio volume pode pertencer ao usuário.
+                continue
+            st = os.fstat(fd)
+            if st.st_uid != 0 or st.st_mode & 0o022:
+                raise PermissionError(f"Diretório de montagem gravável por usuário comum: {path}")
+            if created:
+                os.fchmod(fd, 0o755)
+        if create and os.listdir(fd):
+            raise OSError(f"O diretório de montagem precisa estar vazio: {path}")
+    finally:
+        os.close(fd)
 
 
 def _run_cmd(
@@ -211,7 +239,7 @@ def _run_cmd(
 
 def _cryptsetup_status_info(mapper_name: str) -> Tuple[bool, str, str]:
     """Consulta `cryptsetup status <mapper>` e retorna (eh_luks, tipo, backing_device)."""
-    cryptsetup = _find_bin("cryptsetup", ("/usr/sbin/cryptsetup", "/sbin/cryptsetup", "/usr/bin/cryptsetup"))
+    cryptsetup = _find_bin(("/usr/sbin/cryptsetup", "/sbin/cryptsetup", "/usr/bin/cryptsetup"))
     if not cryptsetup:
         return False, "", ""
     proc, err = _run_cmd([cryptsetup, "status", mapper_name], timeout=10)
@@ -265,41 +293,44 @@ def _find_free_mapper_name(base_name: str) -> Optional[str]:
 
 
 def _find_mounts_for_source(source_dev: str) -> List[str]:
-    findmnt = _find_bin("findmnt", ("/usr/bin/findmnt", "/bin/findmnt"))
+    findmnt = _find_bin(("/usr/bin/findmnt", "/bin/findmnt"))
     if not findmnt:
-        return []
-    real_src = os.path.realpath(source_dev) if os.path.exists(source_dev) else source_dev
+        raise OSError("Utilitário 'findmnt' não encontrado.")
+    real_src = os.path.realpath(source_dev)
     mounts: List[str] = []
-    for candidate in {source_dev, real_src}:
-        proc, err = _run_cmd([findmnt, "-rn", "-o", "TARGET", "-S", candidate], timeout=10)
-        if not err and proc and proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                mp = line.strip()
+    for candidate in dict.fromkeys((source_dev, real_src)):
+        proc, err = _run_cmd(
+            [findmnt, "-Jl", "-o", "TARGET", "-S", candidate], timeout=10,
+        )
+        if err or proc is None or (proc.returncode != 0 and (proc.returncode != 1 or proc.stderr)):
+            raise OSError(f"Não foi possível verificar as montagens de {source_dev}.")
+        if proc.returncode == 0:
+            for item in json.loads(proc.stdout).get("filesystems") or []:
+                mp = item["target"]
                 if mp and mp not in mounts:
                     mounts.append(mp)
     return mounts
 
 
 def _is_mountpoint_active(path: str) -> bool:
-    findmnt = _find_bin("findmnt", ("/usr/bin/findmnt", "/bin/findmnt"))
-    if not findmnt:
-        return os.path.ismount(path)
-    proc, err = _run_cmd([findmnt, "-rn", "--mountpoint", path], timeout=5)
-    return bool(not err and proc and proc.returncode == 0 and proc.stdout.strip())
+    target = os.fsencode(path).replace(b"\\", b"\\134").replace(b" ", b"\\040")
+    target = target.replace(b"\t", b"\\011").replace(b"\n", b"\\012")
+    with open("/proc/self/mountinfo", "rb") as mountinfo:
+        return any(line.split(b" ", 5)[4] == target for line in mountinfo)
 
 
 def _lsblk_subtree_info(dev_path: str) -> Tuple[List[str], List[str], List[str]]:
-    lsblk = _find_bin("lsblk", ("/usr/bin/lsblk", "/bin/lsblk"))
+    lsblk = _find_bin(("/usr/bin/lsblk", "/bin/lsblk"))
     if not lsblk:
-        return [], [], []
+        raise OSError("Utilitário 'lsblk' não encontrado.")
     proc, err = _run_cmd([lsblk, "-J", "-o", "NAME,TYPE,MOUNTPOINTS,FSTYPE", dev_path], timeout=10)
     if err or proc is None or proc.returncode != 0 or not proc.stdout.strip():
-        return [], [], []
+        raise OSError(f"Não foi possível verificar a topologia de {dev_path}.")
 
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return [], [], []
+        raise OSError(f"Resposta inválida ao verificar a topologia de {dev_path}.") from None
 
     mounts: List[str] = []
     crypt_mappers: List[str] = []
@@ -318,20 +349,23 @@ def _lsblk_subtree_info(dev_path: str) -> Tuple[List[str], List[str], List[str]]
         for ch in node.get("children") or []:
             walk(ch, False)
 
-    for b in data.get("blockdevices") or []:
+    devices = data.get("blockdevices")
+    if not devices:
+        raise OSError(f"Dispositivo ausente na topologia: {dev_path}.")
+    for b in devices:
         walk(b, True)
 
     return mounts, crypt_mappers, extra_children
 
 
 def _udev_settle() -> None:
-    udevadm = _find_bin("udevadm", ("/usr/bin/udevadm", "/sbin/udevadm", "/usr/sbin/udevadm"))
+    udevadm = _find_bin(("/usr/bin/udevadm", "/sbin/udevadm", "/usr/sbin/udevadm"))
     if udevadm:
         _run_cmd([udevadm, "settle", "--timeout=5"], timeout=8)
 
 
 def _blkid_field(dev_path: str, field: str) -> str:
-    blkid = _find_bin("blkid", ("/usr/sbin/blkid", "/sbin/blkid", "/usr/bin/blkid"))
+    blkid = _find_bin(("/usr/sbin/blkid", "/sbin/blkid", "/usr/bin/blkid"))
     if not blkid:
         return ""
     proc, err = _run_cmd([blkid, "-o", "value", "-s", field, dev_path], timeout=8)
@@ -339,7 +373,7 @@ def _blkid_field(dev_path: str, field: str) -> str:
 
 
 def _describe_busy_processes(mount_point: str) -> List[str]:
-    fuser = _find_bin("fuser", ("/usr/bin/fuser", "/bin/fuser", "/sbin/fuser"))
+    fuser = _find_bin(("/usr/bin/fuser", "/bin/fuser", "/sbin/fuser"))
     if not fuser:
         return []
     proc, err = _run_cmd([fuser, "-m", mount_point], timeout=8)
@@ -389,8 +423,12 @@ def _mount_decrypted_mapper(
 ) -> Tuple[bool, str, str, str]:
     existing = _find_mounts_for_source(mapper_dev)
     if existing:
-        fstype = _blkid_field(mapper_dev, "TYPE")
-        return True, existing[0], fstype, f"Volume já estava montado em {existing[0]}."
+        for path in existing:
+            if _is_allowed_user_unmount_path(path, username):
+                _verify_mount_directory(path)
+                fstype = _blkid_field(mapper_dev, "TYPE")
+                return True, path, fstype, f"Volume já estava montado em {path}."
+        return False, "", "", "Volume já montado fora do diretório de mídia deste usuário."
 
     fstype = _blkid_field(mapper_dev, "TYPE")
     label = _blkid_field(mapper_dev, "LABEL")
@@ -421,9 +459,12 @@ def _mount_decrypted_mapper(
     if not mount_point:
         return False, "", fstype, mp_reason
 
-    os.makedirs(mount_point, mode=0o750, exist_ok=True)
+    try:
+        _verify_mount_directory(mount_point, create=True)
+    except OSError as exc:
+        return False, "", fstype, f"Ponto de montagem recusado: {exc}"
 
-    mount_bin = _find_bin("mount", ("/usr/bin/mount", "/bin/mount"))
+    mount_bin = _find_bin(("/usr/bin/mount", "/bin/mount"))
     if not mount_bin:
         return False, "", fstype, "Utilitário 'mount' não encontrado."
 
@@ -431,23 +472,12 @@ def _mount_decrypted_mapper(
     opts = ["nosuid", "nodev"]
     if fstype in ("vfat", "exfat", "ntfs", "ntfs3", "msdos"):
         opts.extend([f"uid={pw.pw_uid}", f"gid={pw.pw_gid}", "umask=077"])
-    cmd = [mount_bin, "-o", ",".join(opts), mapper_dev, mount_point]
+    cmd = [mount_bin, "-o", ",".join(opts), "--", mapper_dev, mount_point]
 
     proc, err_run = _run_cmd(cmd, timeout=30)
     if err_run or proc is None or proc.returncode != 0:
         err = err_run or (proc.stderr.strip() if proc else "") or (proc.stdout.strip() if proc else "") or "erro desconhecido"
-        try:
-            if os.path.isdir(mount_point) and not os.listdir(mount_point):
-                os.rmdir(mount_point)
-        except OSError:
-            pass
         return False, "", fstype, f"Falha ao montar {mapper_dev}: {err}"
-
-    if fstype in ("ext2", "ext3", "ext4", "xfs", "btrfs", "f2fs"):
-        try:
-            os.chown(mount_point, pw.pw_uid, pw.pw_gid)
-        except OSError:
-            pass
 
     return True, mount_point, fstype, f"Montado com segurança em {mount_point} ({fstype}, nosuid/nodev)."
 
@@ -472,7 +502,7 @@ def cmd_open_mount(args: List[str]) -> int:
     if any(_is_system_mountpoint(m) for m in sub_mounts):
         return _emit(False, "Operação bloqueada: este dispositivo pertence ao sistema operacional.")
 
-    cryptsetup = _find_bin("cryptsetup", ("/usr/sbin/cryptsetup", "/sbin/cryptsetup", "/usr/bin/cryptsetup"))
+    cryptsetup = _find_bin(("/usr/sbin/cryptsetup", "/sbin/cryptsetup", "/usr/bin/cryptsetup"))
     if not cryptsetup:
         return _emit(False, "Utilitário 'cryptsetup' não encontrado no sistema.")
 
@@ -480,7 +510,9 @@ def cmd_open_mount(args: List[str]) -> int:
     if err_chk or check_luks is None or check_luks.returncode != 0:
         return _emit(False, err_chk or f"O dispositivo {backing_dev} não é um volume LUKS válido.")
 
-    passphrase_bytes = sys.stdin.buffer.read()
+    passphrase_bytes = sys.stdin.buffer.read(4097)
+    if len(passphrase_bytes) > 4096:
+        return _emit(False, "Senha LUKS excede o limite aceito.")
 
     opened_now = False
     if existing_mappers:
@@ -524,9 +556,15 @@ def cmd_open_mount(args: List[str]) -> int:
         _udev_settle()
 
     mapper_dev = f"/dev/mapper/{actual_mapper}"
-    ok_mnt, mp, fstype, msg_mnt = _mount_decrypted_mapper(mapper_dev, preferred_mount, username, pw)
+    try:
+        ok_mnt, mp, fstype, msg_mnt = _mount_decrypted_mapper(mapper_dev, preferred_mount, username, pw)
+    except OSError as exc:
+        ok_mnt, mp, fstype, msg_mnt = False, "", "", str(exc)
     if not ok_mnt:
-        return _emit(False, msg_mnt, mapper=actual_mapper, opened=True, opened_now=opened_now)
+        return _emit(
+            False, f"{msg_mnt} O volume permanece desbloqueado.",
+            mapper=actual_mapper, opened=True, opened_now=opened_now,
+        )
 
     return _emit(
         True,
@@ -607,6 +645,7 @@ def cmd_unmount_close(args: List[str]) -> int:
                 False,
                 f"BLOQUEADO POR SEGURANÇA (S-04): ponto de montagem '{mp}' está fora de /media/{username}/ ou /run/media/{username}/.",
             )
+        _verify_mount_directory(mp)
 
     if extra_children:
         return _emit(
@@ -625,20 +664,19 @@ def cmd_unmount_close(args: List[str]) -> int:
                 "Nada foi forçado para evitar corrupção.",
             )
 
-    sync_bin = _find_bin("sync", ("/usr/bin/sync", "/bin/sync"))
+    sync_bin = _find_bin(("/usr/bin/sync", "/bin/sync"))
     if sync_bin:
         for mp in all_mounts:
             _run_cmd([sync_bin, "-f", mp], timeout=60)
         _run_cmd([sync_bin], timeout=60)
 
-    umount_bin = _find_bin("umount", ("/usr/bin/umount", "/bin/umount"))
+    umount_bin = _find_bin(("/usr/bin/umount", "/bin/umount"))
     if not umount_bin:
         return _emit(False, "Utilitário 'umount' não encontrado.")
 
-    media_prefix = os.path.normpath(f"/media/{username}") + "/"
     unmounted_paths: List[str] = []
     for mp in all_mounts:
-        proc_u, err_u = _run_cmd([umount_bin, mp], timeout=30)
+        proc_u, err_u = _run_cmd([umount_bin, "--", mp], timeout=30)
         if err_u or proc_u is None or proc_u.returncode != 0:
             err = err_u or (proc_u.stderr.strip() if proc_u else "") or "erro desconhecido"
             return _emit(
@@ -658,7 +696,7 @@ def cmd_unmount_close(args: List[str]) -> int:
 
     _udev_settle()
 
-    cryptsetup = _find_bin("cryptsetup", ("/usr/sbin/cryptsetup", "/sbin/cryptsetup", "/usr/bin/cryptsetup"))
+    cryptsetup = _find_bin(("/usr/sbin/cryptsetup", "/sbin/cryptsetup", "/usr/bin/cryptsetup"))
     if not cryptsetup:
         return _emit(False, "Utilitário 'cryptsetup' não encontrado.")
 
@@ -669,15 +707,6 @@ def cmd_unmount_close(args: List[str]) -> int:
             False,
             f"Partição desmontada, mas 'cryptsetup close {mapper_name}' falhou: {err}",
         )
-
-    for mp in unmounted_paths:
-        norm_mp = os.path.normpath(mp)
-        if norm_mp.startswith(media_prefix):
-            try:
-                if os.path.isdir(norm_mp) and not os.listdir(norm_mp):
-                    os.rmdir(norm_mp)
-            except OSError:
-                pass
 
     return _emit(
         True,
@@ -696,15 +725,33 @@ def main() -> int:
 
         if len(sys.argv) < 2:
             return _emit(False, "Ação não especificada.")
-        action = sys.argv[1]
-        rest = sys.argv[2:]
-        if action == "open_mount":
-            return cmd_open_mount(rest)
-        if action == "mount_only":
-            return cmd_mount_only(rest)
-        if action == "unmount_close":
-            return cmd_unmount_close(rest)
-        return _emit(False, f"Ação desconhecida: {action}")
+        actions = {
+            "open_mount": cmd_open_mount,
+            "mount_only": cmd_mount_only,
+            "unmount_close": cmd_unmount_close,
+        }
+        action = actions.get(sys.argv[1])
+        if action is None:
+            return _emit(False, f"Ação desconhecida: {sys.argv[1]}")
+
+        run_fd = os.open("/run", os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            st = os.fstat(run_fd)
+            if st.st_uid != 0 or st.st_mode & 0o022:
+                return _emit(False, "Diretório /run inseguro.")
+            fd = os.open(
+                "diskview-luks.lock", os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600, dir_fd=run_fd,
+            )
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return _emit(False, "Já existe uma operação LUKS do DiskView em andamento.")
+                return action(sys.argv[2:])
+            finally:
+                os.close(fd)
+        finally:
+            os.close(run_fd)
     except Exception as exc:  # B-07: garante JSON mesmo em erro inesperado
         return _emit(False, f"Erro interno inesperado no helper LUKS: {exc}")
 

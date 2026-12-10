@@ -167,13 +167,13 @@ class DeleteWorker(QThread):
         entries: List[FileEntry],
         mode: str,
         use_shred: bool = False,
-        redact_audit: bool = False,
+        device: Optional[int] = None,
     ) -> None:
         super().__init__()
         self.entries = list(entries)
         self.mode = mode  # "trash" ou "permanent"
         self.use_shred = use_shred
-        self.redact_audit = redact_audit
+        self.device = device
 
     def run(self) -> None:
         mounts = list_active_mountpoints()
@@ -181,25 +181,22 @@ class DeleteWorker(QThread):
         total = len(self.entries)
         for idx, fe in enumerate(self.entries, start=1):
             self.progress.emit(idx, total, fe.name)
-            exp_size = fe.apparent_bytes if fe.apparent_bytes > 0 else fe.size_bytes
+            expected = {
+                "expected_size": fe.apparent_bytes if fe.ino else fe.size_bytes,
+                "expected_mtime": fe.mtime,
+                "expected_ino": fe.ino or None,
+                "expected_device": self.device,
+                "expected_ctime_ns": fe.ctime_ns,
+                "redact_audit": True,
+            }
             if self.mode == "trash":
-                res = delete_to_trash(
-                    fe.path,
-                    active_mounts=mounts,
-                    expected_size=exp_size,
-                    expected_mtime=fe.mtime,
-                    expected_ino=fe.ino if fe.ino > 0 else None,
-                    redact_audit=self.redact_audit,
-                )
+                res = delete_to_trash(fe.path, active_mounts=mounts, **expected)
             else:
                 res = delete_permanently(
                     fe.path,
                     use_shred=self.use_shred,
                     active_mounts=mounts,
-                    expected_size=exp_size,
-                    expected_mtime=fe.mtime,
-                    expected_ino=fe.ino if fe.ino > 0 else None,
-                    redact_audit=self.redact_audit,
+                    **expected,
                 )
             results.append(res)
         self.finished_delete.emit(self.mode, results)
@@ -245,6 +242,7 @@ class MainWindow(QMainWindow):
         self._active_workers: Set[QThread] = set()
         self._scan_worker: Optional[ScanWorker] = None
         self._delete_worker: Optional[DeleteWorker] = None
+        self._delete_scan: Optional[ScanResult] = None
         self._luks_worker: Optional[LuksWorker] = None
         self._full_smart_running: bool = False
         self._disk_seq: int = 0
@@ -670,7 +668,6 @@ class MainWindow(QMainWindow):
         layout.addLayout(bar)
 
         self.cat_model = FileTableModel(self)
-        self.thumb_manager.thumbnailReady.connect(self.cat_model.notify_path_updated)
 
         self.cat_table = self._build_file_table_view(self.cat_model)
         self.cat_thumbs = ThumbnailListView(self.cat_model, self.thumb_manager, self)
@@ -1065,6 +1062,13 @@ class MainWindow(QMainWindow):
         if item_to_select is not None:
             self.disk_tree.setCurrentItem(item_to_select)
             self._select_tree_item(item_to_select, auto_scan=self._auto_scan_after_discovery)
+        else:
+            self.selected_disk = None
+            self.selected_volume = None
+            self._custom_scope_path = None
+            self._populate_scope_combo()
+            self._update_luks_buttons()
+            self._clear_scan_views("Nenhum disco disponível.")
 
     def _on_disk_tree_clicked(self, item: QTreeWidgetItem, _col: int) -> None:
         self._select_tree_item(item, auto_scan=True)
@@ -1083,13 +1087,6 @@ class MainWindow(QMainWindow):
             )
 
         self._custom_scope_path = None
-        # P-01: cache de miniaturas em disco desativado para volumes LUKS ou removíveis
-        allow_disk_thumbs = bool(
-            self.selected_volume
-            and not self.selected_volume.is_encrypted
-            and not disk.is_removable
-        )
-        self.thumb_manager.set_disk_cache_enabled(allow_disk_thumbs)
         self._update_disk_header_ui()
         self._populate_scope_combo()
         self._trigger_quick_health(disk)
@@ -1111,6 +1108,8 @@ class MainWindow(QMainWindow):
                     "Volume não montado. Monte o volume no sistema para explorar os arquivos "
                     "(você ainda pode consultar a saúde SMART do disco físico)."
                 )
+        else:
+            self._clear_scan_views("Selecione o escopo e inicie uma varredura.")
 
     def _update_disk_header_ui(self) -> None:
         disk = self.selected_disk
@@ -1312,11 +1311,7 @@ class MainWindow(QMainWindow):
         if dlg.exec_() != ConfirmUnmountLuksDialog.Accepted:
             return
 
-        # Interrompe varredura e limpa miniaturas em RAM do volume LUKS (P-01)
-        self.stop_scan()
-        self.thumb_manager.reset_queue()
-        if vol.mountpoint:
-            self.thumb_manager.purge_prefix(vol.mountpoint)
+        self._clear_scan_views("Preparando o fechamento do volume LUKS.")
         self._start_luks_worker("unmount_close", vol)
 
     def _start_luks_worker(self, action: str, vol: VolumeInfo, passphrase: str = "") -> None:
@@ -1342,7 +1337,7 @@ class MainWindow(QMainWindow):
         self._update_luks_buttons()
 
         tag = "OK" if result.success else "ERRO"
-        self.append_log(f"luks({result.action}) -> {tag}: {result.message}")
+        self.append_log(f"luks({result.action}) -> {tag}")
 
         if result.success:
             self.scan_status_label.setText(result.message)
@@ -1438,7 +1433,7 @@ class MainWindow(QMainWindow):
         self._full_smart_running = True
         self.run_full_smart_btn.setEnabled(False)
         self.run_full_smart_btn.setText("Consultando smartctl…")
-        self.append_log(f"pkexec smartctl -j -H -A -i {disk.dev_path} (aguardando autenticação)...")
+        self.append_log(f"Consulta SMART de {disk.dev_path} aguardando autenticação.")
 
         worker = FullSmartWorker(disk)
         worker.finished_smart.connect(self._on_full_smart_done)
@@ -1531,18 +1526,13 @@ class MainWindow(QMainWindow):
             self._clear_scan_views("Selecione um volume montado para escanear.")
             return
 
-        # Cancela varredura anterior sem bloquear a GUI
-        if self._worker_running(self._scan_worker):
-            self._scan_worker.cancel()  # type: ignore[union-attr]
-
-        self._scan_seq += 1
+        self._clear_scan_views(f"Escaneando {target}...")
         seq = self._scan_seq
 
         self.scan_progress.setVisible(True)
         self.scan_btn.setEnabled(False)
         self.stop_scan_btn.setVisible(True)
-        self.scan_status_label.setText(f"Escaneando {target}...")
-        self.append_log(f"scan -> iniciando varredura segura em {target}")
+        self.append_log("scan -> iniciando varredura")
 
         worker = ScanWorker(seq, target)
         worker.progress.connect(self._on_scan_progress)
@@ -1584,7 +1574,7 @@ class MainWindow(QMainWindow):
             f"{result.total_files:,} arquivo(s) · {format_bytes(result.total_scanned_bytes)}{skip_note}".replace(",", ".")
         )
         self.append_log(
-            f"scan {result.root_path} -> {result.total_files} arq(s), "
+            f"scan -> {result.total_files} arq(s), "
             f"{format_bytes(result.total_scanned_bytes)} ({result.duration_sec:.1f}s)"
         )
 
@@ -1597,7 +1587,10 @@ class MainWindow(QMainWindow):
         self._render_scan_views()
 
     def _clear_scan_views(self, message: str) -> None:
+        self._scan_seq += 1
+        self.stop_scan()
         self.current_scan = None
+        self.thumb_manager.clear()
         self.scan_status_label.setText(message)
         self.scanned_summary_label.setText("—")
         self.storage_bar.set_data({}, 0)
@@ -1697,7 +1690,7 @@ class MainWindow(QMainWindow):
         cat = self.current_scan.categories.get(self.active_category)
         files = cat.files if cat else []
         self.cat_model._filter_text = self.cat_filter_input.text().strip().lower()
-        self.cat_model.set_files(files, reset_checks=True)
+        self.cat_model.set_files(files, reset_checks=True, size_sorted=True)
         self._update_category_note()
         self._update_selection_summary()
 
@@ -1720,7 +1713,7 @@ class MainWindow(QMainWindow):
             self.largest_model.set_files([])
             return
         self.largest_model._filter_text = self.largest_filter_input.text().strip().lower()
-        self.largest_model.set_files(self.current_scan.largest_files, reset_checks=True)
+        self.largest_model.set_files(self.current_scan.largest_files, reset_checks=True, size_sorted=True)
 
     def _populate_folders_table(self) -> None:
         if not self.current_scan:
@@ -1830,8 +1823,9 @@ class MainWindow(QMainWindow):
         act_trash = menu.addAction(f"Enviar para Lixeira ({len(entries)} arq)")
         act_perm = menu.addAction(f"Excluir permanentemente… ({len(entries)} arq)")
 
+        scan = self.current_scan
         chosen = menu.exec_(view.viewport().mapToGlobal(pos))
-        if chosen is None:
+        if chosen is None or scan is not self.current_scan:
             return
         if chosen == act_open:
             self._safe_open_file(entries[0])
@@ -1839,7 +1833,7 @@ class MainWindow(QMainWindow):
             self._xdg_open(entries[0].directory)
         elif chosen == act_copy:
             QApplication.clipboard().setText(entries[0].path)
-            self.append_log(f"clipboard -> {entries[0].path}")
+            self.append_log("Caminho copiado para a área de transferência.")
         elif chosen == act_trash:
             self._execute_trash(entries)
         elif chosen == act_perm:
@@ -1890,9 +1884,9 @@ class MainWindow(QMainWindow):
                 close_fds=True,
                 start_new_session=True,
             )
-            self.append_log(f"xdg-open -> {path}")
-        except OSError as exc:
-            self.append_log(f"xdg-open erro -> {exc}")
+            self.append_log("Arquivo ou pasta enviado ao aplicativo padrão.")
+        except OSError:
+            self.append_log("Falha ao chamar o aplicativo padrão.")
 
     def _on_file_double_clicked(self, view: QAbstractItemView, index: QModelIndex) -> None:
         if not index.isValid():
@@ -1956,32 +1950,33 @@ class MainWindow(QMainWindow):
     def _execute_trash(self, entries: List[FileEntry]) -> None:
         if self._worker_running(self._delete_worker):
             return
+        scan = self.current_scan
         dlg = ConfirmTrashDialog(entries, self)
         if dlg.exec_() != ConfirmTrashDialog.Accepted:
             return
-        self._start_delete_worker(entries, mode="trash", use_shred=False)
+        self._start_delete_worker(entries, mode="trash", use_shred=False, scan=scan)
 
     def _execute_permanent_delete(self, entries: List[FileEntry]) -> None:
         if self._worker_running(self._delete_worker):
             return
-        is_rota = self.selected_disk.is_rotational if self.selected_disk else None
-        is_enc = self.selected_volume.is_encrypted if self.selected_volume else False
-        dlg = ConfirmPermanentDeleteDialog(
-            entries,
-            is_rotational=is_rota,
-            is_encrypted=is_enc,
-            parent=self,
-        )
+        scan = self.current_scan
+        dlg = ConfirmPermanentDeleteDialog(entries, parent=self)
         if dlg.exec_() != ConfirmPermanentDeleteDialog.Accepted:
             return
-        self._start_delete_worker(entries, mode="permanent", use_shred=dlg.use_shred)
+        self._start_delete_worker(entries, mode="permanent", use_shred=dlg.use_shred, scan=scan)
 
-    def _start_delete_worker(self, entries: List[FileEntry], mode: str, use_shred: bool) -> None:
+    def _start_delete_worker(
+        self, entries: List[FileEntry], mode: str, use_shred: bool, scan: Optional[ScanResult],
+    ) -> None:
+        if scan is None or scan is not self.current_scan or self._worker_running(self._delete_worker):
+            self.scan_status_label.setText("A varredura mudou. Selecione os arquivos novamente.")
+            return
+        self.thumb_manager.reset_queue()
         self.scan_progress.setVisible(True)
         self.scan_status_label.setText(f"Processando exclusão segura de {len(entries)} arquivo(s)...")
 
-        redact = bool(self.selected_volume and self.selected_volume.is_encrypted)
-        worker = DeleteWorker(entries, mode=mode, use_shred=use_shred, redact_audit=redact)
+        self._delete_scan = scan
+        worker = DeleteWorker(entries, mode=mode, use_shred=use_shred, device=scan.device)
         worker.progress.connect(
             lambda idx, tot, name: self.scan_status_label.setText(
                 f"Removendo ({idx}/{tot}): {name}"
@@ -1995,27 +1990,29 @@ class MainWindow(QMainWindow):
 
     def _on_delete_finished(self, mode: str, results: List[DeleteResult]) -> None:
         self._delete_worker = None
+        delete_scan = self._delete_scan
+        self._delete_scan = None
         self.scan_progress.setVisible(False)
 
         removed_paths = set()
         errors: List[str] = []
-        freed_bytes = 0
+        total_bytes = 0
 
         for res in results:
             if res.success:
                 removed_paths.add(res.path)
-                freed_bytes += res.size_bytes
-                self.append_log(f"{res.mode} -> OK ({format_bytes(res.size_bytes)}) {res.path}")
+                total_bytes += res.size_bytes
             else:
                 errors.append(f"{res.path}\n  ↳ {res.message}")
-                self.append_log(f"{res.mode} -> BLOQUEADO/ERRO: {res.path} ({res.message})")
+        self.append_log(f"{mode} -> {len(removed_paths)} concluídos, {len(errors)} bloqueados ou com erro.")
 
         if removed_paths:
-            self._prune_deleted_from_state(removed_paths)
-            self._refresh_selected_volume_usage()
+            if self.current_scan is delete_scan:
+                self._prune_deleted_from_state(removed_paths)
+                self._refresh_selected_volume_usage()
             action_lbl = "movido(s) para a Lixeira" if mode == "trash" else "apagado(s) permanentemente"
             self.scan_status_label.setText(
-                f"{len(removed_paths)} arquivo(s) {action_lbl} ({format_bytes(freed_bytes)} liberados)."
+                f"{len(removed_paths)} arquivo(s) {action_lbl} ({format_bytes(total_bytes)})."
             )
         else:
             self.scan_status_label.setText("Nenhum arquivo foi removido.")
@@ -2027,7 +2024,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 title,
-                f"Concluídos: {len(removed_paths)} ({format_bytes(freed_bytes)})\n"
+                f"Concluídos: {len(removed_paths)} ({format_bytes(total_bytes)})\n"
                 f"Bloqueados/Erros: {len(errors)}\n\n" + "\n".join(errors[:10]),
             )
 
@@ -2045,7 +2042,7 @@ class MainWindow(QMainWindow):
             for f in cat.files:
                 if f.path in removed_paths:
                     removed_entries.append(f)
-                    self.thumb_manager.invalidate_path(f.path, mtime=f.mtime, size_bytes=f.size_bytes)
+                    self.thumb_manager.invalidate_path(f.path)
                 else:
                     kept.append(f)
             cat.files = kept

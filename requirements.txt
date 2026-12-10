@@ -5,7 +5,6 @@ PyQt5>=5.15
 #   util-linux   (lsblk, findmnt, mount, umount, blkid)
 #   cryptsetup   (cryptsetup)
 #   policykit-1  (pkexec)
-#   glib2 / gio  (gio trash)
 #   psmisc       (fuser)
 #   smartmontools (smartctl)
 #   udisks2      (udisksctl)

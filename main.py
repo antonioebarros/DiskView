@@ -80,6 +80,9 @@ def _load_app_icon() -> QIcon:
 
 
 def main() -> int:
+    if os.geteuid() == 0:
+        print("Execute o DiskView como usuário comum. As operações de disco solicitam autorização.", file=sys.stderr)
+        return 1
     _install_exception_logger()
     app = QApplication(sys.argv)
     app.setApplicationName("DiskView")

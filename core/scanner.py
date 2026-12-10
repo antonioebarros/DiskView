@@ -5,7 +5,9 @@ from __future__ import annotations
 import heapq
 import os
 import stat
+import sys
 import time
+from itertools import islice
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from core.models import (
@@ -108,9 +110,10 @@ def classify_filename(filename: str, size_bytes: int = 0) -> Tuple[str, str]:
 
     # B-08: .ts grande (> 5 MB) é vídeo MPEG-TS; pequeno é TypeScript
     if ext == ".ts":
-        return ("videos", ext) if size_bytes >= TS_VIDEO_THRESHOLD_BYTES else ("code", ext)
+        return ("videos", ".ts") if size_bytes >= TS_VIDEO_THRESHOLD_BYTES else ("code", ".ts")
 
-    return EXTENSION_MAP.get(ext, "other"), ext
+    category = EXTENSION_MAP.get(ext)
+    return (category, sys.intern(ext)) if category else ("other", ext)
 
 
 def _real_occupied_bytes(st: os.stat_result) -> int:
@@ -133,7 +136,7 @@ def scan_directory(
 ) -> ScanResult:
     """Executa varredura iterativa e segura em `root_path` sem sair do dispositivo (`st_dev`)."""
     start_ts = time.monotonic()
-    norm_root = os.path.normpath(root_path)
+    norm_root = os.path.realpath(root_path)
 
     categories: Dict[str, CategoryStats] = {
         key: CategoryStats(
@@ -153,8 +156,8 @@ def scan_directory(
         return result
 
     root_dev = root_stat.st_dev
+    result.device = root_dev
     seen_hardlinks: Set[Tuple[int, int]] = set()
-    all_files: List[FileEntry] = []
 
     dir_direct: Dict[str, List[int]] = {norm_root: [0, 0]}
     dir_parent: Dict[str, Optional[str]] = {norm_root: None}
@@ -210,6 +213,8 @@ def scan_directory(
 
                     if not stat.S_ISREG(mode):
                         continue
+                    if st.st_dev != root_dev:
+                        continue
 
                     if st.st_nlink > 1:
                         inode_key = (st.st_dev, st.st_ino)
@@ -229,6 +234,7 @@ def scan_directory(
                         extension=ext,
                         ino=st.st_ino,
                         apparent_bytes=st.st_size,
+                        ctime_ns=st.st_ctime_ns,
                     )
 
                     cat = categories[cat_key]
@@ -236,7 +242,6 @@ def scan_directory(
                     cat.file_count += 1
                     cat.files.append(fe)
 
-                    all_files.append(fe)
                     result.total_files += 1
                     result.total_scanned_bytes += size
 
@@ -249,8 +254,11 @@ def scan_directory(
     for cat in categories.values():
         cat.files.sort(key=lambda f: f.size_bytes, reverse=True)
 
-    # D-03: heapq.nlargest em vez de ordenar todos os arquivos globalmente
-    result.largest_files = heapq.nlargest(max_largest, all_files, key=lambda f: f.size_bytes)
+    largest = heapq.merge(
+        *(cat.files for cat in categories.values()), reverse=True,
+        key=lambda f: f.size_bytes,
+    )
+    result.largest_files = list(islice(largest, max(0, max_largest)))
 
     dir_total_bytes: Dict[str, int] = {d: vals[0] for d, vals in dir_direct.items()}
     dir_total_files: Dict[str, int] = {d: vals[1] for d, vals in dir_direct.items()}

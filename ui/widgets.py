@@ -227,7 +227,7 @@ class CategoryCard(QFrame):
 
 
 class ConfirmTrashDialog(QDialog):
-    """Confirmação clara para envio de arquivos à Lixeira nativa (`gio trash`)."""
+    """Confirmação para envio de arquivos à Lixeira do sistema."""
 
     def __init__(self, files: List[FileEntry], parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -245,8 +245,8 @@ class ConfirmTrashDialog(QDialog):
         layout.addWidget(title)
 
         info = QLabel(
-            "Os arquivos abaixo serão movidos para a Lixeira do Linux usando `gio trash`.\n"
-            "Esta ação é REVERSÍVEL: você poderá restaurá-los pela Lixeira do sistema."
+            "Você poderá restaurar estes arquivos pela Lixeira do sistema. "
+            "Em outro volume, a Lixeira precisa estar disponível no próprio volume."
         )
         info.setStyleSheet(f"color: {TEXT_SECONDARY};")
         info.setWordWrap(True)
@@ -285,8 +285,6 @@ class ConfirmPermanentDeleteDialog(QDialog):
         self,
         files: List[FileEntry],
         *,
-        is_rotational: Optional[bool],
-        is_encrypted: bool,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -306,8 +304,8 @@ class ConfirmPermanentDeleteDialog(QDialog):
         layout.addWidget(banner)
 
         warn = QLabel(
-            "Os arquivos NÃO irão para a Lixeira e NÃO poderão ser recuperados depois.\n"
-            "Pastas críticas do sistema continuam bloqueadas automaticamente."
+            "Esta operação remove os arquivos fora da Lixeira. "
+            "Verifique a lista antes de confirmar."
         )
         warn.setStyleSheet(f"color: {TEXT_PRIMARY};")
         warn.setWordWrap(True)
@@ -323,33 +321,14 @@ class ConfirmPermanentDeleteDialog(QDialog):
         preview.setPlainText("\n".join(lines))
         layout.addWidget(preview)
 
-        # Opção shred com aviso inteligente SSD vs HDD
-        self.shred_checkbox = QCheckBox("Sobrescrever conteúdo antes de apagar (shred -u -n 1 -z)")
+        self.shred_checkbox = QCheckBox("Sobrescrever conteúdo antes de apagar")
         self.shred_checkbox.setFont(get_mono_font(9))
         layout.addWidget(self.shred_checkbox)
 
-        if is_rotational is False:
-            self.shred_checkbox.setChecked(False)
-            media_msg = (
-                "Nota técnica (SSD/NVMe): devido a wear-leveling, TRIM e sistemas copy-on-write "
-                "(btrfs/ZFS/F2FS), `shred` NÃO garante apagamento físico dos blocos e gera escrita extra."
-            )
-            if is_encrypted:
-                media_msg += " Como este volume usa criptografia LUKS, a proteção real vem da criptografia do disco."
-        elif is_rotational is True:
-            self.shred_checkbox.setChecked(True)
-            media_msg = (
-                "Nota técnica (HDD): sobrescreve o arquivo (com O_NOFOLLOW + fsync) antes de remover. "
-                "Atenção: em sistemas copy-on-write (btrfs/ZFS/F2FS) ou ext4 com data=journal, "
-                "cópias antigas de blocos podem persistir; criptografia LUKS é a proteção recomendada."
-            )
-        else:
-            self.shred_checkbox.setChecked(False)
-            media_msg = (
-                "Nota técnica: sobrescrita não é confiável em SSDs nem em sistemas copy-on-write (btrfs/ZFS/F2FS)."
-            )
-
-        media_label = QLabel(media_msg)
+        media_label = QLabel(
+            "A sobrescrita pode deixar cópias em SSDs, snapshots e sistemas copy-on-write. "
+            "Arquivos esparsos e com múltiplos hard links são bloqueados nesse modo."
+        )
         media_label.setWordWrap(True)
         media_label.setStyleSheet(f"color: {TEXT_SECONDARY}; padding-left: 18px;")
         layout.addWidget(media_label)
@@ -416,15 +395,15 @@ class HelpDialog(QDialog):
             "│\n"
             "├─ SAÚDE DO DISCO (SMART)\n"
             "│  • Consulta automática sem senha via UDisks2/sysfs ao selecionar um disco.\n"
-            "│  • Clique em [ Saúde SMART ] para relatório completo via `pkexec smartctl`\n"
+            "│  • Clique em [ Saúde SMART ] para consultar o relatório completo\n"
             "│    (pede sua senha na janela nativa do sistema apenas quando solicitado).\n"
             "│\n"
             "├─ SEGURANÇA AO APAGAR\n"
-            "│  • Padrão: [ Enviar p/ Lixeira ] usa `gio trash` (reversível na Lixeira).\n"
+            "│  • Padrão: [ Enviar p/ Lixeira ] permite restaurar pela Lixeira do sistema.\n"
             "│  • Avançado: [ Excluir Permanente… ] exige digitar APAGAR e alerta sobre SSD.\n"
             "│  • Proteção rígida: bloqueia /etc, /usr, /boot, /var, /bin, /home, pontos\n"
             "│    de montagem e links simbólicos apontando para áreas do sistema.\n"
-            "│  • Log de auditoria salvo em: ~/.local/state/diskview/audit.log\n"
+            "│  • O log de auditoria registra operação e resultado, sem nomes de arquivos.\n"
             "│\n"
             "└─ ATALHOS OPCIONAIS: F5 (Atualizar) · Ctrl+F (Filtrar) · Esc (Limpar busca)\n"
         )

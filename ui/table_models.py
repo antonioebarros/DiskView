@@ -31,7 +31,8 @@ class FileTableModel(QAbstractTableModel):
         super().__init__(parent)
         self._all_files: List[FileEntry] = []
         self._visible_files: List[FileEntry] = []
-        self._path_to_row: dict[str, int] = {}
+        self._ordered_files: List[FileEntry] = []
+        self._size_sorted = False
         self._checked_paths: Set[str] = set()
         self._filter_text: str = ""
         self._sort_col: int = 1
@@ -44,14 +45,18 @@ class FileTableModel(QAbstractTableModel):
         self._color_primary = QColor(TEXT_PRIMARY)
         self._color_secondary = QColor(TEXT_SECONDARY)
 
-    def set_files(self, files: List[FileEntry], *, reset_checks: bool = True) -> None:
-        self._all_files = list(files)
+    def set_files(
+        self, files: List[FileEntry], *, reset_checks: bool = True, size_sorted: bool = False,
+    ) -> None:
+        # As listas do scanner são substituídas por inteiro quando o resultado muda.
+        self._all_files = files if size_sorted else list(files)
+        self._size_sorted = size_sorted
         if reset_checks:
             self._checked_paths.clear()
         else:
             valid = {f.path for f in self._all_files}
             self._checked_paths.intersection_update(valid)
-        self._rebuild_visible()
+        self._rebuild_visible(reorder=True)
 
     def set_filter(self, text: str) -> None:
         cleaned = text.strip().lower()
@@ -60,48 +65,43 @@ class FileTableModel(QAbstractTableModel):
         self._filter_text = cleaned
         self._rebuild_visible()
 
-    def _rebuild_visible(self) -> None:
+    def _rebuild_visible(self, *, reorder: bool = False) -> None:
         self.beginResetModel()
+        if reorder or self._sort_col == 0:
+            self._ordered_files = self._ordered()
         if self._filter_text:
             needle = self._filter_text
             self._visible_files = [
-                f for f in self._all_files
+                f for f in self._ordered_files
                 if needle in f.name.lower() or needle in f.directory.lower()
             ]
         else:
-            self._visible_files = list(self._all_files)
-        self._apply_sort_inplace()
-        self._rebuild_index_map()
+            self._visible_files = self._ordered_files
         self.endResetModel()
         self.checkedChanged.emit()
 
-    def _rebuild_index_map(self) -> None:
-        self._path_to_row = {fe.path: idx for idx, fe in enumerate(self._visible_files)}
-
-    def _apply_sort_inplace(self) -> None:
+    def _ordered(self) -> List[FileEntry]:
         reverse = self._sort_order == Qt.DescendingOrder
         col = self._sort_col
-        if col == 0:
-            self._visible_files.sort(
-                key=lambda f: (1 if f.path in self._checked_paths else 0, f.size_bytes),
-                reverse=reverse,
-            )
-        elif col == 1:
-            self._visible_files.sort(key=lambda f: f.size_bytes, reverse=reverse)
-        elif col == 2:
-            self._visible_files.sort(key=lambda f: f.name.lower(), reverse=reverse)
-        elif col == 3:
-            self._visible_files.sort(key=lambda f: f.mtime, reverse=reverse)
-        elif col == 4:
-            self._visible_files.sort(key=lambda f: f.directory.lower(), reverse=reverse)
+        if col == 1 and reverse and self._size_sorted:
+            return self._all_files
+        keys = (
+            lambda f: (f.path in self._checked_paths, f.size_bytes),
+            lambda f: f.size_bytes,
+            lambda f: f.name.lower(),
+            lambda f: f.mtime,
+            lambda f: f.directory.lower(),
+        )
+        if 0 <= col < len(keys):
+            return sorted(self._all_files, key=keys[col], reverse=reverse)
+        return self._all_files
 
     def sort(self, column: int, order: Qt.SortOrder = Qt.AscendingOrder) -> None:  # noqa: N802
+        if column != 0 and self._sort_col == column and self._sort_order == order:
+            return
         self._sort_col = column
         self._sort_order = order
-        self.layoutAboutToBeChanged.emit()
-        self._apply_sort_inplace()
-        self._rebuild_index_map()
-        self.layoutChanged.emit()
+        self._rebuild_visible(reorder=True)
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
         if parent.isValid():
@@ -208,12 +208,6 @@ class FileTableModel(QAbstractTableModel):
             idx = self.index(row, 0)
             self.dataChanged.emit(idx, idx, [Qt.CheckStateRole])
             self.checkedChanged.emit()
-
-    def notify_path_updated(self, path: str) -> None:
-        row = self._path_to_row.get(path)
-        if row is not None and 0 <= row < len(self._visible_files):
-            idx = self.index(row, 0)
-            self.dataChanged.emit(idx, idx, [Qt.DecorationRole])
 
     def set_all_visible_checked(self, checked: bool) -> None:
         if not self._visible_files:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # instalar-seguranca.sh: Instala o helper privilegiado LUKS em local root-owned
-# (/usr/libexec/diskview/luks_helper.py) e a política Polkit com auth_admin_keep.
+# (/usr/libexec/diskview/luks_helper.py), o helper SMART e a política Polkit.
 # ==============================================================================
 set -euo pipefail
 
@@ -24,11 +24,12 @@ fi
 
 install -d -o root -g root -m 0755 "$DEST_DIR"
 install -o root -g root -m 0755 "$SRC_HELPER" "$DEST_HELPER"
+install -o root -g root -m 0755 "$DIR/packaging/smart-helper.sh" "$DEST_DIR/smart-helper"
 echo "✔ Helper LUKS instalado em $DEST_HELPER (root:root 0755)"
 
 if [ -f "$SRC_POLICY" ] && [ -d "/usr/share/polkit-1/actions" ]; then
   install -o root -g root -m 0644 "$SRC_POLICY" "$DEST_POLICY"
-  echo "✔ Política Polkit instalada em $DEST_POLICY (auth_admin_keep)"
+  echo "✔ Política Polkit instalada em $DEST_POLICY"
 fi
 
 echo "Pronto! Agora o DiskView pode abrir, montar e desmontar discos LUKS com segurança."

@@ -388,30 +388,14 @@ def list_active_mountpoints() -> Set[str]:
     """Retorna o conjunto de todos os pontos de montagem ativos no sistema."""
     mounts: Set[str] = {"/"}
     try:
-        proc = subprocess.run(
-            ["findmnt", "-rn", "-o", "TARGET"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if proc.returncode == 0:
-            for line in proc.stdout.splitlines():
-                target = line.strip()
-                if target:
-                    mounts.add(os.path.normpath(target))
-            return mounts
-    except Exception:
-        pass
-
-    # Fallback: /proc/mounts
-    try:
-        with open("/proc/mounts", "r", encoding="utf-8") as f:
+        with open("/proc/self/mountinfo", "rb") as f:
             for line in f:
-                parts = line.split()
-                if len(parts) >= 2:
-                    mp = parts[1].replace("\\040", " ")
-                    mounts.add(os.path.normpath(mp))
+                target = line.split(b" ", 5)[4]
+                for escaped, value in (
+                    (b"\\040", b" "), (b"\\011", b"\t"), (b"\\012", b"\n"), (b"\\134", b"\\"),
+                ):
+                    target = target.replace(escaped, value)
+                mounts.add(os.path.normpath(os.fsdecode(target)))
     except OSError:
         pass
     return mounts
