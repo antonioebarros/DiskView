@@ -64,9 +64,10 @@ def _install_exception_logger() -> None:
 
 
 def _load_app_icon() -> QIcon:
-    """Carrega o ícone hd.png instalado no sistema ou na pasta local do projeto."""
+    """Carrega o ícone do projeto ou o recurso da instalação."""
     local_dir = os.path.dirname(os.path.abspath(__file__))
     candidates = (
+        os.path.join(local_dir, "icone.png"),
         os.path.join(local_dir, "hd.png"),
         "/usr/share/icons/hicolor/512x512/apps/diskview.png",
         "/usr/share/pixmaps/diskview.png",

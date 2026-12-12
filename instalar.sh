@@ -5,7 +5,7 @@
 #   - Comando global em /usr/local/bin/diskview
 #   - Helper LUKS isolado em /usr/libexec/diskview/luks_helper.py (S-01)
 #   - Política Polkit em /usr/share/polkit-1/actions/org.diskview.luks.policy
-#   - Ícone (hd.png) e atalho no menu do sistema (/usr/share/applications/diskview.desktop)
+#   - Ícone e atalho no menu do sistema (/usr/share/applications/diskview.desktop)
 # ==============================================================================
 set -euo pipefail
 
@@ -22,6 +22,7 @@ HELPER_DIR="/usr/libexec/diskview"
 HELPER_DEST="$HELPER_DIR/luks_helper.py"
 POLICY_DEST="/usr/share/polkit-1/actions/org.diskview.luks.policy"
 DESKTOP_DEST="/usr/share/applications/diskview.desktop"
+ICON_SOURCE="$DIR/icone.png"
 ICON_HICOLOR="/usr/share/icons/hicolor/512x512/apps/diskview.png"
 ICON_PIXMAPS="/usr/share/pixmaps/diskview.png"
 
@@ -64,8 +65,8 @@ for f in "$DIR"/ui/*.py; do
   install -o root -g root -m 0644 "$f" "$APP_DEST/ui/$(basename "$f")"
 done
 
-if [ -f "$DIR/hd.png" ]; then
-  install -o root -g root -m 0644 "$DIR/hd.png" "$APP_DEST/hd.png"
+if [ -f "$ICON_SOURCE" ]; then
+  install -o root -g root -m 0644 "$ICON_SOURCE" "$APP_DEST/hd.png"
 fi
 printf '%s✔ Aplicativo instalado em %s (root:root)%s\n' "$G" "$APP_DEST" "$Z"
 
@@ -90,16 +91,16 @@ if [ -f "$DIR/packaging/org.diskview.luks.policy" ] && [ -d "/usr/share/polkit-1
   printf '%s✔ Política Polkit instalada em %s%s\n' "$G" "$POLICY_DEST" "$Z"
 fi
 
-# 5. Ícone (hd.png) no tema hicolor e pixmaps
-if [ -f "$DIR/hd.png" ]; then
+# 5. Ícone no tema hicolor e pixmaps
+if [ -f "$ICON_SOURCE" ]; then
   install -d -o root -g root -m 0755 "$(dirname "$ICON_HICOLOR")"
-  install -o root -g root -m 0644 "$DIR/hd.png" "$ICON_HICOLOR"
+  install -o root -g root -m 0644 "$ICON_SOURCE" "$ICON_HICOLOR"
   if [ -d "/usr/share/pixmaps" ]; then
-    install -o root -g root -m 0644 "$DIR/hd.png" "$ICON_PIXMAPS"
+    install -o root -g root -m 0644 "$ICON_SOURCE" "$ICON_PIXMAPS"
   fi
   printf '%s✔ Ícone instalado em %s%s\n' "$G" "$ICON_HICOLOR" "$Z"
 else
-  printf '%s⚠ Arquivo hd.png não encontrado na pasta; o atalho usará ícone padrão.%s\n' "$Y" "$Z"
+  printf '%s⚠ Arquivo icone.png não encontrado na pasta; o atalho usará ícone padrão.%s\n' "$Y" "$Z"
 fi
 
 # 6. Entrada no menu do sistema (.desktop)
